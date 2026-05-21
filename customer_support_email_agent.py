@@ -1,16 +1,17 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-from typing import TypedDict, Literal
-from langgraph.graph import StateGraph, START, END
-from langgraph.types import interrupt, Command, RetryPolicy
-from langchain.messages import HumanMessage
-
 import os
 import io
+
+from typing import TypedDict, Literal
 from dotenv import load_dotenv
 from PIL import Image as PILImage
+from langchain.messages import HumanMessage
 from langchain.chat_models import init_chat_model
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt, Command, RetryPolicy
+from langgraph.checkpoint.memory import MemorySaver
 
 # 加载 .env 文件
 load_dotenv(override=True)
@@ -52,6 +53,8 @@ class EmailAgentState(TypedDict):
     draft_response: str | None
     messages: list[str] | None
 
+
+# ==================== 节点函数 ====================
 
 def read_email(state: EmailAgentState) -> dict:
     """提取并解析邮件内容"""
@@ -216,7 +219,7 @@ def draft_response(state: EmailAgentState) -> Command[Literal["human_review", "s
     )
 
 
-def human_review(state: EmailAgentState) -> Command[Literal["send_reply", END]]:
+def human_review(state: EmailAgentState) -> Command[Literal["send_reply"]]:
     """使用 interrupt 暂停等待人工审核，并根据决策路由"""
 
     classification = state.get('classification', {})
@@ -232,14 +235,10 @@ def human_review(state: EmailAgentState) -> Command[Literal["send_reply", END]]:
     })
 
     # 处理人工决策
-    if human_decision.get("approved"):
-        return Command(
-            update={"draft_response": human_decision.get("edited_response", state.get('draft_response', ''))},
-            goto="send_reply"
-        )
-    else:
-        # 拒绝意味着人工将直接处理
-        return Command(update={}, goto=END)
+    return Command(
+        update={"draft_response": human_decision.get("edited_response", state.get('draft_response', ''))},
+        goto="send_reply"
+    )
 
 
 def send_reply(state: EmailAgentState) -> dict:
@@ -248,77 +247,81 @@ def send_reply(state: EmailAgentState) -> dict:
     return {}
 
 
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import RetryPolicy
+# ==================== 构建工作流 ====================
 
-# 创建工作流图
-workflow = StateGraph(EmailAgentState)
+def build_workflow() -> StateGraph:
+    """构建并返回编译后的工作流图"""
+    workflow = StateGraph(EmailAgentState)
 
-# 添加节点及适当的错误处理
-workflow.add_node("read_email", read_email)
-workflow.add_node("classify_intent", classify_intent)
-
-# 为可能存在瞬时故障的节点添加重试策略
-workflow.add_node(
-    "search_documentation",
-    search_documentation,
-    retry_policy=RetryPolicy(max_attempts=3)
-)
-workflow.add_node("bug_tracking", bug_tracking)
-workflow.add_node("draft_response", draft_response)
-workflow.add_node("human_review", human_review)
-workflow.add_node("send_reply", send_reply)
-
-# 仅添加必要的边
-workflow.add_edge(START, "read_email")
-workflow.add_edge("read_email", "classify_intent")
-workflow.add_edge("send_reply", END)
-
-# 使用 checkpointer 编译以支持持久化
-memory = MemorySaver()
-app = workflow.compile(checkpointer=memory)
-
-# try:
-#     graph_png = app.get_graph().draw_mermaid_png()
-#     img = PILImage.open(io.BytesIO(graph_png))
-#     img.show()
-# except Exception:
-#     # 此功能需要额外的依赖，为可选项
-#     pass
-
-
-# 测试：紧急账单问题
-initial_state = {
-    "email_content": "我的订阅被扣了两次费用！这非常紧急！",
-    "sender_email": "customer@example.com",
-    "email_id": "email_123",
-    "messages": []
-}
-
-# 使用 thread_id 运行以支持持久化
-config = {"configurable": {"thread_id": "customer_23"}}
-result = app.invoke(initial_state, config)
-
-if '__interrupt__' in result:
-    # 图在 human_review 节点暂停，等待人工审核
-    print(f"人工审核中断:{result['__interrupt__']}")
-
-    approved = input("是否审核通过该自动回复的邮件？同意请回复y/Y，不同意请回复n/N: ")
-    if approved in ("y", "Y"):
-        approved = True
-    else:
-        approved = False
-    # 提供人工输入以恢复执行
-    human_response = Command(
-        resume={
-            "approved": approved,
-            "edited_response": "非常抱歉给您带来了重复扣费的问题，我们已立即为您发起退款..."
-        }
+    # 添加节点
+    workflow.add_node("read_email", read_email)
+    workflow.add_node("classify_intent", classify_intent)
+    workflow.add_node(
+        "search_documentation",
+        search_documentation,
+        retry_policy=RetryPolicy(max_attempts=3)
     )
+    workflow.add_node("bug_tracking", bug_tracking)
+    workflow.add_node("draft_response", draft_response)
+    workflow.add_node("human_review", human_review)
+    workflow.add_node("send_reply", send_reply)
 
-    # 恢复执行
-    final_result = app.invoke(human_response, config)
-    print("邮件发送成功!")
-else:
-    # 邮件已直接处理完成，无需人工审核
-    print("邮件已直接处理完成，无需人工审核")
+    # 添加边
+    workflow.add_edge(START, "read_email")
+    workflow.add_edge("read_email", "classify_intent")
+    workflow.add_edge("send_reply", END)
+
+    memory = MemorySaver()
+    return workflow.compile(checkpointer=memory)
+
+
+# ==================== 主程序入口 ====================
+
+if __name__ == "__main__":
+    app = build_workflow()
+
+    # 绘制流程图
+    graph_png = app.get_graph().draw_mermaid_png()
+    img = PILImage.open(io.BytesIO(graph_png))
+    img.show()
+
+    # 测试：紧急账单问题
+    initial_state = {
+        # "email_content": "我的订阅被扣了两次费用！这非常紧急！",
+        "email_content": "我发现一个会导致反复扣款的系统恶性bug",
+        "sender_email": "customer@example.com",
+        "email_id": "email_123",
+        "messages": []
+    }
+
+    # 使用 thread_id 运行以支持持久化
+    config = {"configurable": {"thread_id": "customer_23"}}
+    result = app.invoke(initial_state, config)
+
+    if '__interrupt__' in result:
+        # 图在 human_review 节点暂停，等待人工审核
+        print(f"人工审核中断:{result['__interrupt__']}")
+
+        approved = input("是否审核通过该自动回复的邮件？同意请回复Y，不同意请回复N: ")
+        if approved in ("y", "Y"):
+            approved = True
+            edited_response = "非常抱歉给您带来了重复扣费的问题，我们已立即为您发起退款..."
+        else:
+            approved = False
+            reject_reason = input("请输入不同意的原因: ")
+            human_email_reply = input("请输入人工编写的邮件内容(参考：非常抱歉给您带来了重复扣费的问题，我们已立即为您发起退款...):")
+            edited_response = reject_reason + human_email_reply
+        # 提供人工输入以恢复执行
+        human_response = Command(
+            resume={
+                "approved": approved,
+                "edited_response": edited_response
+            }
+        )
+
+        # 恢复执行
+        final_result = app.invoke(human_response, config)
+        print("邮件发送成功!")
+    else:
+        # 邮件已直接处理完成，无需人工审核
+        print("邮件已直接处理完成，无需人工审核")
